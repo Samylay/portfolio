@@ -1,0 +1,1248 @@
+#!/usr/bin/env node
+// The deterministic spine of the factory, and the ONLY writer of factory/jobs/<id>/job.json.
+// Agents never edit job state. They do their work, then the orchestrator calls a command here,
+// and this script decides what stage the job is in and what happens next.
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  AUTO_ANSWER_NOTE, LESSON_AGENTS, PR_SECTIONS, RISKS, SURFACES, TERMINAL, TYPES, addLesson, afterGrill, afterReviews, checkBuildNote, checkReview, checkSpecCriteria, computeStats, decideApproval, decideBaseCheck, formatDuration,
+  finishPrDescription, lessonsToPromote, markSeen, parseDependencies, parseGrill, parseTrackerCommand, planJob, sampled, validateTickets, validatePrDescription, renderBrief, renderBriefs, BRIEF_ROLES, renderEvidence, renderLessons, scanDiff, slugify, stageDurations, usageByStage, usageTotals,
+  decideGateBase, decideHeadPin, decideHostMerge, HOST_NEXT_STEP, jobRules, combineRuleSets, SHA, decidePanel, decideReviewRanges, lastReviewed, reviewRange, renderCheck, roundReviewers, summarizeTestOutput, missingBoundaryProbes, missingProbesBeyond,
+  changedPaths, decideReroute, renderReroute, charterFiles, charterGlobs, failureSignature, decideGateFailure, renderStall, checkLogNames, renderCheckOutput, renderFindings, isBlocking,
+} from '../lib/core.mjs';
+import {
+  GH_ENABLED, ROOT, gh, ghTry, git, gitRaw, gitTry, jobDir, jobFiles, listJobs, loadConfig, readConfigAt, loadJob, loadLessons, saveJob, saveLessons, sh, writeJobFile,
+} from '../lib/env.mjs';
+import { detectSetup, resolveChecks, runChecks, tail } from '../lib/checks.mjs';
+
+const cfg = loadConfig();
+const SELF = 'node factory/bin/job.mjs';
+
+function parseArgs(argv) {
+  const out = { _: [], flags: {} };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq > 0) out.flags[a.slice(2, eq)] = a.slice(eq + 1);
+      else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) out.flags[a.slice(2)] = argv[++i];
+      else out.flags[a.slice(2)] = true;
+    } else out._.push(a);
+  }
+  return out;
+}
+
+// While a command runs on behalf of a ticket comment, its output is captured instead of printed.
+let sink = null;
+function fail(msg) { if (sink) throw new Error(msg); console.error(`ERROR: ${msg}`); process.exit(1); }
+function say(msg) { if (sink) sink.push(msg); else console.log(msg); }
+
+const LABEL_RUNNING = `${cfg.label}:running`;
+const LABEL_HUMAN = `${cfg.label}:needs-human`;
+
+/** Labels are how the ticket tracker shows a human, and any other factory, what a ticket is doing. */
+function label(job, add, remove = []) {
+  if (!job.issue || !GH_ENABLED) return;
+  const n = String(job.issue);
+  for (const l of remove) ghTry(['issue', 'edit', n, '--remove-label', l]);
+  for (const l of add) {
+    if (ghTry(['issue', 'edit', n, '--add-label', l]).ok) continue;
+    ghTry(['label', 'create', l, '--color', l === LABEL_HUMAN ? 'D93F0B' : 'FBCA04']);
+    ghTry(['issue', 'edit', n, '--add-label', l]);
+  }
+}
+
+function transition(job, stage, note) {
+  const was = job.stage;
+  if (stage === 'needs-human' && was !== 'needs-human') label(job, [LABEL_HUMAN]);
+  if (was === 'needs-human' && stage !== 'needs-human') label(job, [], [LABEL_HUMAN]);
+  if (TERMINAL.includes(stage)) label(job, [], [LABEL_RUNNING, LABEL_HUMAN]);
+  if (job.stage !== stage) job.prevStage = job.stage;
+  job.stage = stage;
+  job.history.push({ stage, at: new Date().toISOString(), ...(note ? { note } : {}) });
+  // A finished job that went wrong somewhere owes the factory a lesson.
+  // A merged job that went cleanly is still sampled now and then, to catch what every agent missed.
+  if (TERMINAL.includes(stage)) job.learn = (job.mistakes || []).length || (stage === 'merged' && sampled(job.id, cfg.memory.sampleCleanJobs)) ? 'pending' : 'none';
+}
+
+/** Every failure along the way is kept: this is the raw material the factory learns from. */
+function recordMistake(job, stage, kind, detail) {
+  job.mistakes = job.mistakes || [];
+  job.mistakes.push({ stage, kind, detail: String(detail || '').slice(0, 500), round: job.round, at: new Date().toISOString() });
+}
+
+function requireStage(job, ...stages) {
+  if (!stages.includes(job.stage)) fail(`Job ${job.id} is in "${job.stage}", but this command needs: ${stages.join(' or ')}.\n${nextHint(job)}`);
+}
+
+function comment(job, body) {
+  if (!job.issue || !cfg.comments || !GH_ENABLED) return;
+  ghTry(['issue', 'comment', String(job.issue), '--body', `**Factory** (job \`${job.id}\`): ${body}`]);
+}
+
+function hasOrigin() { return gitTry(['remote', 'get-url', 'origin']).ok; }
+
+function baseBranch() {
+  if (cfg.baseBranch) return cfg.baseBranch;
+  const head = gitTry(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
+  if (head.ok) return head.out.replace(/^origin\//, '');
+  return git(['branch', '--show-current']) || 'main';
+}
+
+function changedFiles(job) {
+  const r = gitTry(['diff', '--name-only', `${job.baseRef}...HEAD`], job.worktree);
+  return r.ok ? r.out.split(/\r?\n/).filter(Boolean) : [];
+}
+
+/**
+ * Every path the job's pinned head changes against the base, both sides of a rename, read in the main checkout so a
+ * missing or broken worktree cannot hide a change. null when it cannot be read: approval then fails closed.
+ */
+function touchedPaths(job) {
+  if (!job.baseRef || !job.lastGate?.head) return null;
+  const r = gitRaw(['diff', '--name-only', '-z', '--no-renames', '--no-relative', '--no-color', '--no-ext-diff', `${job.baseRef}...${job.lastGate.head}`]);
+  return r.ok ? r.out.split('\0').filter(Boolean) : null;
+}
+
+/** The product charter files on the base branch, read in the main checkout; null when the base cannot be listed. */
+function baseCharter(job) {
+  if (!charterGlobs(cfg).length) return [];
+  if (!job.baseRef) return null;
+  const r = gitRaw(['ls-tree', '-r', '-z', '--full-tree', '--name-only', job.baseRef]);
+  return r.ok ? charterFiles(r.out.split('\0').filter(Boolean), cfg) : null;
+}
+
+function cleanupWorktree(job) {
+  if (job.worktree && existsSync(job.worktree)) gitTry(['worktree', 'remove', '--force', job.worktree]);
+  gitTry(['worktree', 'prune']);
+  gitTry(['branch', '-D', job.branch]);
+}
+
+function blockJob(job, reason, waitingFor = null) {
+  transition(job, 'needs-human', reason);
+  job.blockedReason = reason;
+  job.waitingFor = waitingFor;
+  comment(job, `needs a human. ${reason}`);
+}
+
+/** What the orchestrator should do next for this job. This is what makes the factory resumable. */
+function nextHint(job) {
+  const dir = jobDir(job.id);
+  const ctx = `Job dir: ${dir} | Worktree: ${job.worktree} | Round: ${job.round}`;
+  switch (job.stage) {
+    case 'intake':
+      return `NEXT: delegate to agent "factory-intake" (model ${cfg.models.intake}). ${ctx}\n      then: ${SELF} intake ${job.id} --decision <accept|reject|needs-info|split> --risk <low|medium|high> --type <${TYPES.join('|')}> --pain <low|high> --surfaces <csv of ${SURFACES.join(',')}> --reason "<one line>"`;
+    case 'decompose':
+      return `NEXT: delegate to agent "factory-decompose" (model ${cfg.models.decompose}). ${ctx}\n      then: ${SELF} split ${job.id}`;
+    case 'design':
+      return `NEXT: delegate to agent "factory-design" (model ${cfg.models.design}). ${ctx}\n      then: ${SELF} design-done ${job.id}`;
+    case 'spec':
+      return `NEXT: delegate to agent "factory-spec" (model ${cfg.models.spec}). ${ctx} | Spec round: ${job.specRound}\n      then: ${SELF} spec-done ${job.id}`;
+    case 'grill':
+      return `NEXT: delegate to agent "factory-grill" (model ${cfg.models.grill}). ${ctx} | Spec round: ${job.specRound}\n      then: ${SELF} grill ${job.id} --result <clear|revise|ask> --summary "<one line>"`;
+    case 'build':
+      return `NEXT: delegate to agent "factory-builder" (model ${cfg.models.builder}). ${ctx}\n      then: ${SELF} gate ${job.id}`;
+    case 'gate':
+      if (job.reopened?.round === job.round && job.reopened.rule === 'head-moved') return `NEXT: ${SELF} gate ${job.id}   (the branch moved after review, so the new head is gated again)`;
+      return `NEXT: ${SELF} gate ${job.id}   (a previous gate run was interrupted)`;
+    case 'review': {
+      const pending = afterReviews(job, cfg).pending || [];
+      const ranges = job.panels?.[job.round]?.ranges;
+      const reads = (name) => { const range = reviewRange(ranges, name); return range ? `range ${range}` : 'whole diff'; };
+      const list = roundReviewers(job).filter((r) => pending.includes(r.name)).map((r) => `"factory-reviewer-${r.name}" (model ${r.model}, ${reads(r.name)})`).join(', ');
+      return `NEXT: delegate to these reviewer agents, in parallel if your harness can: ${list}. ${ctx}\n      after each: ${SELF} verdict ${job.id} <reviewer> <pass|fail> --summary "<one line>"`;
+    }
+    case 'approve':
+      return `NEXT: delegate to agent "factory-approver" (model ${cfg.models.approver}). ${ctx}\n      then: ${SELF} approve ${job.id} --decision <merge|escalate> --reason "<one line>"`;
+    case 'needs-human':
+      return `WAITING ON HUMAN (${job.waitingFor || 'guidance'}): ${job.blockedReason || 'no reason recorded'}\n      human says go:      ${SELF} approve-human ${job.id}\n      human wants changes: ${SELF} feedback ${job.id} "<what they said>"\n      human says drop it:  ${SELF} reject ${job.id} --reason "<why>"`;
+    default:
+      if (job.learn === 'pending') return `DONE: job is ${job.stage}, and ${job.mistakes.length ? `it made ${job.mistakes.length} mistake(s) along the way` : 'it was picked for a routine retro'}.\n      NEXT: delegate to agent "factory-retro" (model ${cfg.models.approver}). ${ctx}\n      then: ${SELF} learned ${job.id}`;
+      return `DONE: job is ${job.stage}.`;
+  }
+}
+
+/** Writes the full brief.md and one brief-<role>.md per stage, while the job is not finished. */
+function writeBrief(job) {
+  if (TERMINAL.includes(job.stage)) return;
+  for (const [name, text] of Object.entries(renderBriefs(job, loadLessons(), cfg, baseCharter(job)))) writeJobFile(job, name, text);
+}
+
+function report(job, headline) {
+  saveJob(job);
+  writeBrief(job);
+  say(`${headline}\n[${job.id}] stage=${job.stage} round=${job.round}\n${nextHint(job)}`);
+}
+
+// ---------------------------------------------------------------- commands
+
+const commands = {};
+
+/** Runs another command with its output captured, for work done on behalf of a ticket comment. */
+function quietly(name, args) {
+  const out = [];
+  sink = out;
+  try { commands[name](args); return { ok: true, out: out.join('\n') }; } catch (e) { return { ok: false, out: String(e.message) }; } finally { sink = null; }
+}
+
+/** A trusted human answered a waiting job in a ticket comment: act on it. */
+function readTracker(job) {
+  const r = ghTry(['issue', 'view', String(job.issue), '--json', 'comments']);
+  if (!r.ok) return null;
+  const comments = JSON.parse(r.out).comments;
+  // Only what was said after the factory last spoke on the ticket. Going by position in the thread
+  // avoids trusting this machine's clock to agree with the tracker's.
+  const lastOwn = comments.findLastIndex((c) => c.body.startsWith('**Factory**'));
+  const since = Date.parse(job.history.at(-1).at);
+  for (const c of comments.slice(lastOwn + 1)) {
+    if (lastOwn < 0 && Date.parse(c.createdAt) <= since) continue;
+    if (c.id === job.trackerSeen || !cfg.tracker.trusted.includes(c.authorAssociation)) continue;
+    const cmd = parseTrackerCommand(c.body, cfg.tracker.commandPrefix);
+    if (!cmd) continue;
+    job.trackerSeen = c.id;
+    saveJob(job);
+    const args = { _: cmd.action === 'feedback' ? [job.id, cmd.text] : [job.id], flags: cmd.action === 'reject' ? { reason: cmd.text || 'Rejected on the ticket' } : {} };
+    const done = quietly(cmd.action === 'approve' ? 'approve-human' : cmd.action, args);
+    return { job: job.id, by: c.author && c.author.login, action: cmd.action, ok: done.ok, result: done.out.split('\n')[0] };
+  }
+  return null;
+}
+
+commands.queue = () => {
+  let jobs = listJobs();
+  const fromTracker = [];
+  if (GH_ENABLED) for (const j of jobs.filter((x) => x.stage === 'needs-human' && x.issue)) { const t = readTracker(j); if (t) fromTracker.push(t); }
+  jobs = listJobs();
+  const active = jobs.filter((j) => !TERMINAL.includes(j.stage));
+  const running = active.filter((j) => j.stage !== 'needs-human');
+  let pending = [];
+  const blocked = [];
+  const claimedElsewhere = [];
+  let warning = null;
+  if (GH_ENABLED) {
+    const r = ghTry(['issue', 'list', '--label', cfg.label, '--state', 'open', '--limit', '200', '--json', 'number,title,body,labels']);
+    if (r.ok) {
+      const mine = new Set(active.map((j) => j.issue).filter(Boolean));
+      const all = ghTry(['issue', 'list', '--state', 'open', '--limit', '1000', '--json', 'number']);
+      const open = new Set(all.ok ? JSON.parse(all.out).map((i) => i.number) : []);
+      const finished = new Set(jobs.filter((j) => TERMINAL.includes(j.stage)).map((j) => j.issue).filter(Boolean));
+      for (const i of JSON.parse(r.out).sort((a, b) => a.number - b.number)) {
+        if (mine.has(i.number)) continue;
+        // The tracker's label search lags by a few seconds. For a ticket this factory already
+        // finished with, ask for the ticket itself before believing it is queued again.
+        if (finished.has(i.number)) {
+          const now = ghTry(['issue', 'view', String(i.number), '--json', 'state,labels']);
+          if (!now.ok) continue;
+          const fresh = JSON.parse(now.out);
+          if (fresh.state !== 'OPEN' || !fresh.labels.some((l) => l.name === cfg.label)) continue;
+          i.labels = fresh.labels;
+        }
+        const entry = { number: i.number, title: i.title };
+        const waitingOn = parseDependencies(i.body).filter((d) => d !== i.number && open.has(d));
+        // Another factory has this ticket. Two runs must never do the same work.
+        if (i.labels.some((l) => l.name === LABEL_RUNNING)) claimedElsewhere.push(entry);
+        else if (waitingOn.length) blocked.push({ ...entry, waitingOn });
+        else pending.push(entry);
+      }
+    } else warning = `Could not read GitHub issues: ${r.err}`;
+  }
+  if (running.length) {
+    // A job started before role briefs existed has only brief.md until its next report: write the rest now.
+    const names = Object.keys(renderBriefs(running[0], [], cfg, []));
+    for (const j of running) if (names.some((n) => !existsSync(join(jobDir(j.id), n)))) writeBrief(j);
+  }
+  const slots = Math.max(0, cfg.concurrency - running.length);
+  say(JSON.stringify({
+    concurrency: cfg.concurrency,
+    freeSlots: slots,
+    running: running.map((j) => ({ id: j.id, stage: j.stage, round: j.round, next: nextHint(j) })),
+    toLearn: jobs.filter((j) => j.learn === 'pending').map((j) => ({ id: j.id, mistakes: j.mistakes.length, next: nextHint(j) })),
+    needsHuman: active.filter((j) => j.stage === 'needs-human').map((j) => ({ id: j.id, title: j.title, reason: j.blockedReason })),
+    pendingIssues: pending,
+    ...(blocked.length ? { blockedByDependencies: blocked } : {}),
+    ...(claimedElsewhere.length ? { claimedElsewhere, claimedElsewhereNote: `These carry the "${LABEL_RUNNING}" label but have no job here. Another factory is working on them; if none is, remove the label to release them.` } : {}),
+    ...(fromTracker.length ? { fromTracker } : {}),
+    startNow: pending.slice(0, slots).map((i) => `${SELF} create ${i.number}`),
+    ...(warning ? { warning } : {}),
+  }, null, 2));
+};
+
+commands.create = ({ _, flags }) => {
+  let issue = null;
+  let title = flags.title;
+  let body = flags.body || '';
+  let url = null;
+  if (_[0]) {
+    issue = Number(String(_[0]).replace(/^#/, ''));
+    if (!Number.isInteger(issue)) fail('Usage: create <issue-number>  |  create --title "..." [--body "..."]');
+    const existing = listJobs().find((j) => j.issue === issue && !TERMINAL.includes(j.stage));
+    if (existing) return report(existing, `Job already exists for issue #${issue}.`);
+    const data = JSON.parse(gh(['issue', 'view', String(issue), '--json', 'number,title,body,url']));
+    ({ title, body, url } = data);
+  }
+  if (!title || title === true) fail('Usage: create <issue-number>  |  create --title "..." [--body "..."]');
+
+  const idBase = issue ? `${issue}-${slugify(title)}` : `L${listJobs().filter((j) => !j.issue).length + 1}-${slugify(title)}`;
+  let id = idBase;
+  for (let n = 2; existsSync(jobDir(id)); n++) id = `${idBase}-r${n}`;
+  const base = baseBranch();
+  // baseRef is the ref the job will merge into: origin/<base> for a job that gets a pull request, the local base otherwise.
+  const remote = issue && GH_ENABLED && hasOrigin();
+  if (remote) gitTry(['fetch', 'origin', base]);
+  const baseRef = remote && gitTry(['rev-parse', '--verify', '--quiet', `origin/${base}`]).ok ? `origin/${base}` : base;
+  const branch = `factory/${id}`;
+  const worktree = resolve(ROOT, cfg.worktreeDir, id);
+  mkdirSync(resolve(ROOT, cfg.worktreeDir), { recursive: true });
+  const wt = gitTry(['worktree', 'add', '-b', branch, worktree, baseRef]);
+  if (!wt.ok) fail(`Could not create worktree: ${wt.err}`);
+
+  const now = new Date().toISOString();
+  const job = {
+    id, issue, url, title, source: issue ? 'issue' : 'local', branch, base, baseRef, worktree,
+    stage: 'intake', prevStage: null, waitingFor: null, round: 1, specRound: 1, risk: null, pain: null, surfaces: [], reviewers: [],
+    type: null, plan: null, mistakes: [], learn: null, verdicts: {}, gateFailures: 0, gateSignatures: [], usage: [], pr: null, createdAt: now, updatedAt: now,
+    history: [{ stage: 'intake', at: now }],
+  };
+  writeJobFile(job, 'issue.md', `# ${title}\n\n${url ? `${url}\n\n` : ''}${body || '(no description)'}`);
+
+  if (!flags['no-setup']) {
+    const setup = cfg.setup === null ? detectSetup(worktree) : cfg.setup;
+    const failed = setup.map((cmd) => ({ cmd, ...sh(cmd, worktree) })).filter((r) => r.code !== 0);
+    if (failed.length) writeJobFile(job, 'setup-failed.md', failed.map((f) => `## \`${f.cmd}\` exited ${f.code}\n\n\`\`\`\n${tail(f.out, 60)}\n\`\`\``).join('\n\n'));
+  }
+  label(job, [LABEL_RUNNING]);
+  comment(job, `picked up. Starting intake. To answer the factory while it waits on you, comment here starting with \`${cfg.tracker.commandPrefix}\`: \`${cfg.tracker.commandPrefix} approve\`, \`${cfg.tracker.commandPrefix} reject <why>\`, or \`${cfg.tracker.commandPrefix} <your answer or feedback>\`.`);
+  report(job, `Created job ${id} on branch ${branch}.`);
+};
+
+commands.intake = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'intake');
+  const { decision, risk, reason } = flags;
+  const pain = flags.pain || 'low';
+  if (!['accept', 'reject', 'needs-info', 'split'].includes(decision)) fail('--decision must be accept, reject, needs-info or split');
+  if (decision === 'split') {
+    transition(job, 'decompose', reason || 'Too big for one job');
+    return report(job, 'Too big for one job. It will be split into tickets.');
+  }
+  if (decision === 'reject') {
+    transition(job, 'rejected', reason || 'Rejected at intake');
+    cleanupWorktree(job);
+    comment(job, `rejected at intake. ${reason || ''}`);
+    if (job.issue && GH_ENABLED) ghTry(['issue', 'edit', String(job.issue), '--remove-label', cfg.label]);
+    return report(job, 'Rejected.');
+  }
+  if (decision === 'needs-info') {
+    blockJob(job, `Intake needs more information: ${reason || 'see intake.md'}`, 'answers');
+    return report(job, 'Blocked for more information.');
+  }
+  if (!RISKS.includes(risk)) fail(`--risk must be one of ${RISKS.join(', ')}`);
+  const type = flags.type;
+  if (!TYPES.includes(type)) fail(`--type must be one of ${TYPES.join(', ')}`);
+  if (!['low', 'high'].includes(pain)) fail('--pain must be low or high');
+  const surfaces = String(flags.surfaces || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const unknown = surfaces.filter((s) => !SURFACES.includes(s));
+  if (unknown.length) fail(`Unknown surfaces: ${unknown.join(', ')}. Allowed: ${SURFACES.join(', ')}`);
+  if (!existsSync(join(jobDir(job.id), 'intake.md'))) fail(`intake.md is missing from ${jobDir(job.id)}. The intake agent must write it before the job is accepted.`);
+  const plan = planJob({ type, risk, pain, surfaces }, cfg);
+  Object.assign(job, { type, risk, pain, surfaces, reviewers: plan.reviewers, planReview: plan.planReview, plan: { design: plan.design, specCheck: plan.specCheck, autoMerge: plan.autoMerge, approach: plan.approach, skills: plan.skills, stages: plan.stages } });
+  transition(job, plan.design ? 'design' : 'spec', reason);
+  comment(job, `accepted as a **${type}**. Risk **${risk}**, touches: ${surfaces.join(', ') || 'nothing flagged'}. Pipeline: ${plan.stages.join(' → ')}.`);
+  report(job, 'Accepted.');
+};
+
+commands.split = ({ _ }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'decompose');
+  const file = join(jobDir(job.id), 'tickets.json');
+  if (!existsSync(file)) fail(`tickets.json is missing from ${jobDir(job.id)}. The decompose agent must write it.`);
+  let tickets;
+  try { tickets = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { fail(`tickets.json is not valid JSON: ${e.message}`); }
+  const { problems, order } = validateTickets(tickets);
+  if (problems.length) fail(`tickets.json needs fixing:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+  if (!job.issue || !GH_ENABLED) fail(`Splitting creates tickets in the ticket tracker, and this job has none to hang them from. Run: ${SELF} block ${job.id} --reason "Too big for one job; file it as a GitHub issue so it can be split."`);
+  // Created in dependency order, and remembered as we go so a retry never files a ticket twice.
+  job.children = job.children || {};
+  for (const key of order) {
+    if (job.children[key]) continue;
+    const t = tickets.find((x) => x.key === key);
+    const deps = t.dependsOn.map((d) => `#${job.children[d]}`);
+    const body = `${t.body.trim()}\n\n---\nPart of #${job.issue}.${deps.length ? `\nDepends on ${deps.join(', ')}` : ''}`;
+    const url = gh(['issue', 'create', '--title', t.title, '--label', cfg.label, '--body-file', '-'], { input: body }).split(/\r?\n/).pop();
+    job.children[key] = Number(url.split('/').pop());
+    saveJob(job);
+  }
+  comment(job, `too big for one job, so it was split into ${order.map((k) => `#${job.children[k]}`).join(', ')}. They are built in dependency order; this ticket stays open to track them.`);
+  ghTry(['issue', 'edit', String(job.issue), '--remove-label', cfg.label]);
+  transition(job, 'split', `split into ${order.length} tickets`);
+  cleanupWorktree(job);
+  report(job, `Split into ${order.length} tickets.`);
+};
+
+commands['design-done'] = ({ _ }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'design');
+  if (!existsSync(join(jobDir(job.id), 'design.md'))) fail(`design.md is missing from ${jobDir(job.id)}. The design agent must write it.`);
+  transition(job, 'spec');
+  report(job, 'Design written.');
+};
+
+commands['spec-done'] = ({ _ }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'spec');
+  if (!existsSync(join(jobDir(job.id), 'spec.md'))) fail(`spec.md is missing from ${jobDir(job.id)}. The spec agent must write it.`);
+  const spec = readFileSync(join(jobDir(job.id), 'spec.md'), 'utf8');
+  const noCriteria = checkSpecCriteria(spec);
+  if (noCriteria) fail(noCriteria.message);
+  const probes = missingBoundaryProbes(spec, cfg);
+  if (probes.problems.length) {
+    const file = writeProbes(job, probes);
+    fail(`spec.md does not pass the Boundary probes check (lesson L10). Fix these, listed in ${file}:\n${probes.problems.map((p) => `- ${p.message}`).join('\n')}`);
+  }
+  if (job.plan ? job.plan.specCheck : cfg.specReview) {
+    transition(job, 'grill');
+    return report(job, 'Spec written. It goes to the spec check next.');
+  }
+  specAccepted(job, 'Spec written.');
+};
+
+/** probes-<specRound>.md: what stops the spec at the Boundary probes check. Returns the file name. */
+function writeProbes(job, { anchors, problems }) {
+  const file = `probes-${job.specRound || 1}.md`;
+  writeJobFile(job, file, `# Boundary probes, spec round ${job.specRound || 1}: FAIL\n\nAnchors that fired: ${anchors.join(', ') || 'none (the spec has a Boundary probes section, so it is checked)'}.\n\n## Problems\n\n${problems.map((p) => `- ${p.message}`).join('\n')}\n\nThe format is under "Boundary probes" in \`.claude/agents/factory-spec.md\`.\n`);
+  return file;
+}
+
+const PLAN_REASON = 'Plan review: read spec.md and approve it, or give feedback, before any code is written.';
+
+function specAccepted(job, headline) {
+  if (job.planReview && !job.planApproved) {
+    blockJob(job, PLAN_REASON, 'plan');
+    return report(job, headline + ' Waiting for a human to approve the plan.');
+  }
+  transition(job, 'build');
+  report(job, headline);
+}
+
+commands.grill = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'grill');
+  if (!['clear', 'revise', 'ask'].includes(flags.result)) fail('--result must be clear, revise or ask');
+  const file = 'grill-' + job.specRound + '.md';
+  if (!existsSync(join(jobDir(job.id), file))) fail(file + ' is missing from ' + jobDir(job.id) + '. The spec check agent must write it.');
+  if (!existsSync(join(jobDir(job.id), 'spec.md'))) fail('spec.md is missing from ' + jobDir(job.id) + '. The spec check has nothing to check.');
+  const text = readFileSync(join(jobDir(job.id), file), 'utf8');
+  const spec = readFileSync(join(jobDir(job.id), 'spec.md'), 'utf8');
+  const beyond = missingProbesBeyond({ spec, text, file }, cfg);
+  if (beyond.length) fail(beyond.map((p) => p.message).join('\n'));
+  // Backstop: spec.md edited after spec-done no longer passes its Boundary probes.
+  const probes = missingBoundaryProbes(spec, cfg);
+  // Committed paths, so a recommendation naming a protected file without its folder still holds.
+  const files = job.worktree && existsSync(job.worktree) ? git(['ls-files', '-z'], job.worktree).split('\0').filter(Boolean) : null;
+  const next = afterGrill(job, flags.result, cfg, parseGrill(text), probes.problems, files);
+  const probeFile = flags.result === 'clear' && probes.problems.length ? writeProbes(job, probes) : null;
+  if (flags.result !== 'clear') recordMistake(job, 'spec', flags.result === 'ask' ? 'spec-open-question' : 'spec-gap', flags.summary === true ? file : flags.summary || file);
+  if (next.autoAnswered) {
+    const n = acceptRecommendations(job, 'factory');
+    comment(job, "accepted the spec check's recommended answers in " + file + ' itself; no item needed a human. Plan review and approval still apply.');
+    return report(job, "The factory accepted the spec check's recommended answers (no item needed a human). The spec writer will fold them in from feedback-" + n + '.md.');
+  }
+  const see = probeFile || file;
+  if (next.stage === 'spec') {
+    job.specRound = next.specRound;
+    transition(job, 'spec', 'spec has gaps: see ' + see);
+    return report(job, 'The spec has gaps the spec writer can close. It must address ' + see + '.');
+  }
+  if (probeFile) {
+    blockJob(job, `The spec's Boundary probes still fail after ${job.specRound} attempts. Fix spec.md as ${probeFile} lists, then approve or give feedback.`, 'answers');
+    comment(job, `the spec's Boundary probes section still has problems (lesson L10). See ${probeFile} in the job folder.`);
+    return report(job, `The spec's Boundary probes still fail. See ${probeFile}.`);
+  }
+  if (next.waitingFor === 'answers') {
+    const lead = next.exhausted ? 'The spec still has gaps after ' + job.specRound + ' attempts.' : 'The spec has open questions only a person can answer.';
+    blockJob(job, lead + ' Answer the questions in ' + file + ', or approve to accept its recommended answers.', 'answers');
+    const why = '\nThe factory did not answer them itself because:\n' + next.held.map((h) => '- ' + h).join('\n');
+    comment(job, 'the spec has open questions for a human. See ' + file + ' in the job folder.' + why);
+    return report(job, 'Spec check found questions for a human.' + why);
+  }
+  specAccepted(job, 'Spec check passed.');
+};
+
+/**
+ * The whole gate on the worktree's HEAD, written to `file`. No transition and no accounting: the caller decides.
+ * `base` names the sha a base check merged in; without it, the gate records where `job.baseRef` is after the fetch.
+ */
+function runGate(job, file, title, { intro = '', base } = {}) {
+  const wt = job.worktree;
+  const problems = [];
+  const sections = [];
+  const dirty = git(['status', '--porcelain'], wt);
+  if (dirty) problems.push(`Uncommitted changes in the worktree. Commit everything:\n\`\`\`\n${tail(dirty, 30)}\n\`\`\``);
+  const ahead = Number(gitTry(['rev-list', '--count', `${job.baseRef}..HEAD`], wt).out || 0);
+  if (!ahead) problems.push(`No commits on ${job.branch}. Nothing was built.`);
+
+  if (hasOrigin()) gitTry(['fetch', 'origin', job.base]);
+  const baseSha = base || git(['rev-parse', '--verify', job.baseRef], wt);
+  const mt = gitTry(['merge-tree', '--write-tree', 'HEAD', job.baseRef], wt);
+  if (mt.code === 1) problems.push(`The branch conflicts with ${job.baseRef}. Merge ${job.baseRef} into the branch and resolve the conflicts.`);
+  // Read before the checks run: the file names the commit they ran on, even if a check commits.
+  const gated = git(['rev-parse', 'HEAD'], wt);
+
+  const pinned = ['--no-color', '--no-ext-diff', '-M'];
+  // Trimmed by gitTry: read for findings and anchor names only, never for line positions (L11).
+  const diff = gitTry(['diff', ...pinned, '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', `${job.baseRef}...HEAD`], wt).out;
+  const nameStatus = gitTry(['diff', ...pinned, '--name-status', `${job.baseRef}...HEAD`], wt).out;
+  const scan = scanDiff(diff, nameStatus, cfg);
+  if (scan.blocking) problems.push('The slop and secrets scan found blocking problems (listed below). Fix the cause; do not suppress checks, skip tests, or commit credentials.');
+  // The job's own rules: `checks` and `slop` from the branch's config, on top of main's (jobRules).
+  const branch = readConfigAt(wt);
+  const own = jobRules(cfg, branch.cfg, resolveChecks(wt, cfg));
+  const ownError = branch.error || own.error;
+  const key = (f) => `${f.rule}|${f.file}|${f.line}`;
+  const ownFindings = own.slop ? scanDiff(diff, nameStatus, { ...cfg, slop: own.slop }).findings.filter((f) => !scan.findings.some((m) => key(m) === key(f))) : [];
+  sections.push(...renderFindings({ main: scan.findings, job: ownFindings }));
+
+  const dir = jobDir(job.id);
+  const read = (f, missing) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : missing);
+  const pr = read('pr.md', null);
+  const prProblems = pr === null ? [`pr.md is missing from ${dir}.`] : validatePrDescription(pr);
+  if (prProblems.length) {
+    problems.push('The pull request description (pr.md in the job folder) is missing or not in the required format. Fix what is listed below.');
+    sections.push(`## Pull request description\n\nRequired headings, in this order: ${PR_SECTIONS.join(', ')}.\n\n${prProblems.map((p) => `- ${p}`).join('\n')}`);
+  }
+
+  const note = `build-${job.round}.md`;
+  const spec = read('spec.md', null);
+  const specProblem = checkSpecCriteria(spec);
+  const evidence = checkBuildNote({ spec, note: read(note, null), files: git(['ls-files', '-z'], wt).split('\0').filter(Boolean), round: job.round, diff }, cfg);
+  sections.push(renderEvidence(evidence, job.round));
+  if (specProblem) problems.push(specProblem.message);
+  else if (evidence.problems.length) problems.push(`The build note (${note} in ${dir}) does not prove every acceptance criterion. Fix what is listed under "Acceptance criteria evidence".`);
+
+  let checks = { results: [], pass: true, none: false };
+  let ownChecks = { results: [], pass: true };
+  if (!problems.length) {
+    checks = runChecks(wt, cfg);
+    if (checks.none) sections.push('## Checks\n\nWARNING: no checks are configured and none were detected. Add `checks` to factory/factory.config.json.');
+    else sections.push(`## Checks\n\n${checks.results.map(renderCheck).join('\n')}`);
+    const mainFailed = checks.results.filter((x) => !x.pass);
+    for (const r of mainFailed) problems.push(`Check \`${r.cmd}\` failed with exit code ${r.code}.`);
+    if (own.checks.length) ownChecks = runChecks(wt, cfg, { set: 'job', checks: own.checks });
+    // Every failed check's full output goes to a log in the job folder before the gate file names it.
+    const failed = [...mainFailed, ...ownChecks.results.filter((x) => !x.pass)];
+    const names = checkLogNames(file.replace(/\.md$/, ''), failed);
+    const output = failed.map((r, i) => {
+      try { writeJobFile(job, names[i], String(r.out ?? '')); }
+      catch (e) { throw new Error(`Could not write ${names[i]} in the job folder (${e.code || 'error'}).`); }
+      return renderCheckOutput(r, join(dir, names[i]));
+    });
+    sections.push(...output.slice(0, mainFailed.length));
+    if (own.checks.length) sections.push(`## Checks (this job's config)\n\n${ownChecks.results.map(renderCheck).join('\n')}`, ...output.slice(mainFailed.length));
+  }
+  const ownScanBlocking = ownFindings.some(isBlocking);
+  const sets = combineRuleSets({ main: { scanBlocking: scan.blocking, checksPass: checks.pass }, job: { scanBlocking: ownScanBlocking, checksPass: ownChecks.pass, error: ownError } });
+  if (sets.failed.includes('job')) {
+    const why = [ownError && `job-config-invalid: ${ownError}`, ...ownChecks.results.filter((r) => !r.pass).map((r) => `check \`${r.cmd}\` failed with exit code ${r.code}`), ownScanBlocking && 'its slop and secrets scan blocks (listed below)'];
+    problems.push(`The job's own rules (factory/factory.config.json on the branch) fail${sets.failed.includes('main') ? ' too' : " where main's pass"}: ${why.filter(Boolean).join('; ')}.`);
+  }
+
+  const pass = problems.length === 0;
+  const head = `# ${title}, round ${job.round}: ${pass ? 'PASS' : 'FAIL'}\n\n${intro}Checked against ${job.baseRef} at ${baseSha.slice(0, 7)}.\n\nGated commit: ${gated}.\n\nDiff: ${scan.stats.files} files, +${scan.stats.added} -${scan.stats.removed}.`;
+  writeJobFile(job, file, [head, pass ? '' : `## Must fix\n\n${problems.map((p) => `- ${p}`).join('\n')}`, ...sections].filter(Boolean).join('\n\n'));
+
+  const testCounts = (out) => {
+    const summary = summarizeTestOutput(out);
+    if (!summary) return null;
+    const { failing, ...counts } = summary;
+    return counts;
+  };
+  const record = { round: job.round, stats: scan.stats, none: checks.none, checks: [...checks.results, ...ownChecks.results].map((r) => ({ name: r.name, cmd: r.cmd, set: r.set, pass: r.pass, code: r.code, ms: r.ms, tests: testCounts(r.out) })), base: baseSha, head: gated };
+  // What made the gate fail, for the stall brake: the full check output, and no local path from the gate file.
+  const failure = {
+    roots: [wt, ROOT, tmpdir()], dirty: dirty ? dirty.split(/\r?\n/) : [], noCommits: !ahead, conflict: mt.code === 1 ? { base: baseSha, files: [] } : null,
+    prProblems: pr === null ? ['pr.md is missing'] : prProblems, evidence: evidence.problems,
+    findings: [...scan.findings.map((f) => ({ ...f, set: 'main' })), ...ownFindings.map((f) => ({ ...f, set: 'job' }))],
+    jobConfigError: ownError || null, checks: [...checks.results, ...ownChecks.results],
+  };
+  return { pass, problems, record, specProblem, files: changedPaths(nameStatus), failure };
+}
+
+/** What the gate needs to know about the base before its checks. An odd git error throws, and the job stays in gate. */
+function gateBaseFacts(job) {
+  const wt = job.worktree;
+  if (hasOrigin()) gitTry(['fetch', 'origin', job.base]);
+  const target = git(['rev-parse', '--verify', `${job.baseRef}^{commit}`], wt);
+  const contained = gitTry(['merge-base', '--is-ancestor', target, 'HEAD'], wt);
+  if (contained.code !== 0 && contained.code !== 1) throw new Error(`git merge-base failed: ${contained.err}`);
+  const dirty = Boolean(git(['status', '--porcelain'], wt));
+  const ahead = Number(gitTry(['rev-list', '--count', `${job.baseRef}..HEAD`], wt).out || 0);
+  return { target, facts: { baseInHead: contained.code === 0, dirty, ahead, merge: null } };
+}
+
+/** One more gate failure: back to the builder, or to a human when it repeats the last one or the brake is reached. */
+function gateFailed(job, file, note = '', facts = {}) {
+  job.gateFailures += 1;
+  const { signature, parts } = failureSignature(facts);
+  const previous = Array.isArray(job.gateSignatures) ? job.gateSignatures : [];
+  const d = decideGateFailure({ failures: job.gateFailures, previous, signature }, cfg);
+  job.gateSignatures = [...previous, signature];
+  if (d.rule === 'stall') {
+    blockJob(job, renderStall(parts, file));
+    return report(job, 'Gate FAILED the same way twice: not converging.');
+  }
+  if (d.rule === 'cap') {
+    blockJob(job, `The gate has failed ${job.gateFailures} times. See ${file}.`);
+    return report(job, 'Gate FAILED too many times.');
+  }
+  transition(job, 'build', `gate failed (${job.gateFailures})${note}`);
+  report(job, `Gate FAILED. The builder must read ${file} and fix it.`);
+}
+
+/** The base conflicts with the branch: undo the merge and send it back. Nobody erred, so no mistake is recorded. */
+function gateBaseConflict(job, file, target, m) {
+  const wt = job.worktree;
+  const conflicted = gitTry(['diff', '--name-only', '--diff-filter=U', '-z'], wt).out.split('\0').filter(Boolean);
+  gitTry(['merge', '--abort'], wt); // fails harmlessly when git refused to start the merge
+  const left = git(['status', '--porcelain'], wt);
+  if (left) {
+    // Never reset someone's worktree: a person decides what to keep.
+    blockJob(job, `Merging ${job.baseRef} at the gate failed, and aborting it left the worktree dirty:\n${left}`);
+    return report(job, 'Gate merge could not be undone.');
+  }
+  const short = target.slice(0, 7);
+  const files = conflicted.length ? `: ${conflicted.map((p) => `\`${p}\``).join(', ')}` : ' (git named no conflicted file; see its output below)';
+  writeJobFile(job, file, `# Gate, round ${job.round}: FAIL\n\nThe base moved: ${job.baseRef} is at ${short}, which the branch did not contain, and merging it into the branch conflicts. No other check ran.\n\nChecked against ${job.baseRef} at ${short}.\n\n## Must fix\n\n- Merge ${job.baseRef} into the branch and resolve the conflicts${files}. Then commit, so the gate checks the merged result.\n\n### Output of \`git merge\`\n\n\`\`\`\n${tail(`${m.out}\n${m.err}`.trim())}\n\`\`\``);
+  job.lastGate = { round: job.round, base: target, head: git(['rev-parse', 'HEAD'], wt), stats: { files: 0, added: 0, removed: 0 }, none: false, checks: [], conflict: true };
+  return gateFailed(job, file, ': the base conflicts', { conflict: { base: target, files: conflicted } });
+}
+
+/**
+ * What the builder changed in a reopened round: the diff from the reviewed head merged with `target` (conflict
+ * markers left in) to HEAD. Read untrimmed, so leading blank lines keep their line numbers. Null on any git failure.
+ * A conflicted path whose text cannot be read is left out of `texts`, which brings back the full panel.
+ */
+function resolutionFacts(job, target) {
+  const reviewed = job.reopened.reviewedHead;
+  if (!reviewed) return null;
+  const run = (args, codes = [0]) => {
+    const r = gitRaw(args, job.worktree);
+    if (!codes.includes(r.code)) throw new Error(r.err);
+    return r.out;
+  };
+  try {
+    run(['merge-base', '--is-ancestor', reviewed, 'HEAD']);
+    const [tree, ...rest] = run(['merge-tree', '--write-tree', '--name-only', '-z', reviewed, target], [0, 1]).split('\0');
+    const end = rest.indexOf('') < 0 ? rest.length : rest.indexOf('');
+    const conflicted = [...new Set(rest.slice(0, end))];
+    // Messages follow: <number of paths>, the paths, a stable conflict type, the message text.
+    const wholeFile = [];
+    for (let i = end + 1; i < rest.length && rest[i];) {
+      const n = Number(rest[i]);
+      const paths = rest.slice(i + 1, i + 1 + n);
+      if (['CONFLICT (binary)', 'CONFLICT (modify/delete)'].includes(rest[i + 1 + n])) wholeFile.push(...paths);
+      i += n + 3;
+    }
+    const diff = ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-renames'];
+    const texts = Object.create(null);
+    for (const path of conflicted) {
+      const blob = gitRaw(['cat-file', 'blob', `${tree}:${path}`], job.worktree);
+      if (blob.ok) texts[path] = blob.out;
+    }
+    return {
+      conflicted,
+      files: run([...diff, '--name-only', '-z', tree, 'HEAD']).split('\0').filter(Boolean),
+      diff: run([...diff, '-U0', '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', tree, 'HEAD']),
+      texts,
+      wholeFile,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The git facts decideReviewRanges reads for each reviewer's last reviewed commit. A failed git call gives null, never a throw. */
+function rangeFacts(last, gated) {
+  const facts = Object.create(null);
+  if (typeof gated !== 'string' || !SHA.test(gated)) return facts;
+  for (const seen of Object.values(last)) {
+    const c = seen?.commit;
+    if (typeof c !== 'string' || !SHA.test(c) || c === gated || Object.hasOwn(facts, c)) continue;
+    const m = gitTry(['rev-list', '--merges', '--count', `${c}..${gated}`]);
+    facts[c] = { ancestor: isAncestor(c, gated), merges: m.ok && /^\d+$/.test(m.out) ? Number(m.out) : null };
+  }
+  return facts;
+}
+
+/**
+ * Adds the surfaces and reviewers the diff touches but intake missed (decideReroute, add-only), records them in
+ * job.reroutes, and says what was added under "## Re-route" in the gate file. Returns what was added.
+ */
+function applyReroute(job, file, files) {
+  const d = decideReroute({ job, files }, cfg);
+  const { surfaces, reviewers } = d.added;
+  if (surfaces.length) {
+    job.surfaces = d.surfaces;
+    job.reroutes = job.reroutes || [];
+    job.reroutes.push({ round: job.round, at: new Date().toISOString(), gated: job.lastGate.head, surfaces: surfaces.map((s) => ({ name: s.name, paths: s.paths.slice(0, 20) })), reviewers });
+  }
+  if (reviewers.length) job.reviewers = d.reviewers;
+  if (d.stages) job.plan.stages = d.stages;
+  const text = readFileSync(join(jobDir(job.id), file), 'utf8').trimEnd();
+  writeJobFile(job, file, `${text}\n\n## Re-route\n\n${renderReroute(d.added)}`);
+  return d.added;
+}
+
+/** The ticket comment for reviewers added at the gate. */
+function rerouteComment(job, { surfaces, reviewers }) {
+  const touched = surfaces.map((s) => `${s.name} (${s.paths[0]})`).join(', ');
+  return `the build touches ${touched}, so ${reviewers.map((r) => r.name).join(', ')} now review it, from round ${job.round}. Pipeline: ${(job.plan?.stages || []).join(' → ')}.`;
+}
+
+/** Decides who reviews this round and what each reads, records both, and says so at the end of the gate file the approver reads. */
+function recordPanel(job, file, target) {
+  const resolution = job.reopened?.round === job.round ? resolutionFacts(job, target) : null;
+  const panel = decidePanel({ reopened: job.reopened, previous: job.verdicts[job.round - 1] || {}, resolution }, job, cfg);
+  const gated = job.lastGate.head;
+  const last = lastReviewed(job.verdicts, panel.reviewers, job.round);
+  const ranges = decideReviewRanges({ reviewers: panel.reviewers, verdicts: job.verdicts, round: job.round, gated, facts: rangeFacts(last, gated) });
+  job.panels = job.panels || {};
+  job.panels[String(job.round)] = { ...panel, ranges };
+  const rangeLine = (name) => {
+    const range = reviewRange(ranges, name);
+    return `Range for ${name}: ${range ? `${range} (delta since round ${last[name].round})` : `whole diff, ${job.baseRef}...HEAD (${ranges[name].rule})`}.`;
+  };
+  const text = readFileSync(join(jobDir(job.id), file), 'utf8').trimEnd();
+  writeJobFile(job, file, `${text}\n\n## Review panel\n\nRule: ${panel.rule}. Reviewers: ${panel.reviewers.join(', ')}. Reason: ${panel.reason}.\nBeyond the conflict: ${panel.beyond.join(', ') || 'none'}.\n${panel.reviewers.map(rangeLine).join('\n')}`);
+}
+
+commands.gate = ({ _ }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'build', 'gate');
+  if (!existsSync(job.worktree)) fail(`Worktree is missing: ${job.worktree}`);
+  transition(job, 'gate');
+  saveJob(job);
+  const file = `gate-${job.round}.md`;
+  // A base that moved since the build is merged first, so the checks and the reviewers see what will merge.
+  const { target, facts } = gateBaseFacts(job);
+  const merged = decideGateBase(facts).next === 'merge';
+  if (merged) {
+    const m = gitTry(['merge', '--no-ff', '-m', `Merge ${job.baseRef} into ${job.branch}`, target], job.worktree);
+    if (decideGateBase({ ...facts, merge: m.ok ? 'clean' : 'conflict' }).next === 'build') return gateBaseConflict(job, file, target, m);
+  }
+  const intro = `The base moved: the factory merged ${job.baseRef} at ${target.slice(0, 7)} into the branch before the gate.\n\n`;
+  const { pass, problems, record, specProblem, files, failure } = runGate(job, file, 'Gate', merged ? { intro, base: target } : {});
+  job.lastGate = merged ? { ...record, merged: { base: target, commit: record.head } } : record;
+  if (pass) {
+    const added = applyReroute(job, file, files);
+    recordPanel(job, file, target);
+    job.verdicts[job.round] = {};
+    job.gateSignatures = [];
+    transition(job, 'review');
+    const names = added.reviewers.map((r) => r.name).join(', ');
+    if (names) comment(job, rerouteComment(job, added));
+    return report(job, `Gate PASSED.${names ? ` Re-routed: added ${names}.` : ''}`);
+  }
+  if (specProblem) {
+    // The builder cannot fix a missing spec, so this is not a gate failure: a person sends it back to the spec writer.
+    recordMistake(job, 'spec', 'gate-spec', specProblem.message);
+    blockJob(job, `${specProblem.message} Send it back: feedback ${job.id} "<guidance>" --to spec.`);
+    return report(job, `Gate stopped: ${specProblem.rule}.`);
+  }
+  recordMistake(job, 'build', 'gate-failure', problems.map((p) => p.split('\n')[0]).join(' | '));
+  gateFailed(job, file, '', failure);
+};
+
+function prBody(job) {
+  const dir = jobDir(job.id);
+  const read = (f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8').trim() : '');
+  const fewer = (p) => (p?.rule === 'conflict-only' ? ` (conflict-only: ${p.reviewers.length === 1 ? 'one reviewer' : `${p.reviewers.length} reviewers`})` : '');
+  const rounds = Object.entries(job.verdicts).filter(([, v]) => Object.keys(v).length).map(([round, v]) => `- Round ${round}: ${Object.entries(v).map(([n, x]) => `${n} ${x.verdict}`).join(', ')}${fewer(job.panels?.[round])}`);
+  const spec = read('spec.md');
+  const gate = job.lastGate || { checks: [] };
+  const sha = (s) => s.slice(0, 7);
+  const when = !gate.head || !gate.base ? 'These ran on this exact commit before any reviewer saw it.'
+    : gate.rechecked ? `These ran on this exact commit (${sha(gate.head)}) after the factory merged ${job.baseRef} at ${sha(gate.base)} into the branch. The reviewers saw the branch before that merge, which brought in only the base's own commits.`
+      : gate.merged ? `These ran on this exact commit (${sha(gate.head)}), after the factory merged ${job.baseRef} at ${sha(gate.merged.base)} into the branch, before any reviewer saw it.`
+      : `These ran on this exact commit (${sha(gate.head)}, checked against ${job.baseRef} at ${sha(gate.base)}) before any reviewer saw it.`;
+  const ran = gate.checks.length
+    ? gate.checks.map((c) => `| \`${c.cmd}\`${c.set === 'job' ? " (this job's config)" : ''} | ${c.pass ? 'passed' : 'FAILED'} | ${formatDuration(c.ms)} |`)
+    : ['| (no checks configured) | - | - |'];
+  const fold = (title, body) => (body ? `<details><summary>${title}</summary>\n\n${body.length > 20000 ? `${body.slice(0, 20000)}\n\n(truncated)` : body}\n\n</details>` : '');
+  return [
+    finishPrDescription(read('pr.md')),
+    `### Checks the factory ran\n\n${when}\n\n| Check | Result | Time |\n|---|---|---|\n${ran.join('\n')}`,
+    `### Reviews\n\n${rounds.join('\n') || 'Reviews have not run yet.'}`,
+    '---',
+    job.issue ? `Closes #${job.issue}` : '',
+    '> This pull request was written and reviewed by AI agents in the software factory. A human owns the decision to ship it.',
+    `**Kind:** ${job.type} | **Risk:** ${job.risk} | **Touches:** ${job.surfaces.join(', ') || 'nothing flagged'} | **Review rounds:** ${job.round} | **Gate failures:** ${job.gateFailures}`,
+    fold('Builder notes', read(`build-${job.round}.md`)),
+    fold('Design', read('design.md')),
+    fold('Spec', spec),
+  ].filter(Boolean).join('\n\n');
+}
+
+function openPr(job) {
+  if (!job.issue || !GH_ENABLED || !hasOrigin()) return;
+  const push = gitTry(['push', '-u', 'origin', job.branch], job.worktree);
+  if (!push.ok) throw Object.assign(new Error(`git push failed: ${push.err}`), { push: true, detail: push.err });
+  if (job.pr) { gh(['pr', 'edit', String(job.pr.number), '--body-file', '-'], { input: prBody(job) }); return; }
+  const url = gh(['pr', 'create', '--head', job.branch, '--base', job.base, '--title', `${job.title} (#${job.issue})`, '--body-file', '-'], { input: prBody(job) }).split(/\r?\n/).pop();
+  job.pr = { url, number: Number(url.split('/').pop()) };
+}
+
+commands.verdict = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'review');
+  const [, name, verdict] = _;
+  if (!job.reviewers.some((r) => r.name === name)) fail(`"${name}" is not a reviewer on this job. Reviewers: ${job.reviewers.map((r) => r.name).join(', ')}`);
+  const panel = roundReviewers(job);
+  if (!panel.some((r) => r.name === name)) fail(`"${name}" is not on the round ${job.round} review panel. Reviewers this round: ${panel.map((r) => r.name).join(', ')}`);
+  if (!['pass', 'fail'].includes(verdict)) fail('Verdict must be pass or fail');
+  const file = `review-${job.round}-${name}.md`;
+  if (!existsSync(join(jobDir(job.id), file))) fail(`${file} is missing from ${jobDir(job.id)}. The reviewer must write its findings there first.`);
+  const refused = checkReview(readFileSync(join(jobDir(job.id), file), 'utf8'), verdict);
+  if (refused.length) fail(`${file} cannot be recorded as ${verdict}:\n${refused.map((p) => `- ${p.message}`).join('\n')}\nRe-run the ${name} reviewer, or record the verdict its file states.`);
+  job.verdicts[job.round] = { ...(job.verdicts[job.round] || {}), [name]: { verdict, at: new Date().toISOString(), summary: flags.summary === true ? '' : flags.summary || '', commit: job.lastGate?.head ?? null } };
+
+  if (verdict === 'fail') recordMistake(job, 'build', `review-fail:${name}`, flags.summary === true ? file : flags.summary || file);
+  const result = afterReviews(job, cfg);
+  if (!result.done) return report(job, `Recorded ${name}: ${verdict}. Waiting on: ${result.pending.join(', ')}.`);
+  const summary = Object.entries(job.verdicts[job.round]).map(([n, v]) => `${n} ${v.verdict}`).join(', ');
+  if (result.stage === 'approve') {
+    try { openPr(job); } catch (e) {
+      // A push the remote refused may mean the branch moved during review: decide it like a moved head.
+      const remote = e.push && job.pr ? remoteHead(job) : null;
+      const d = remote !== null && !(remote && isAncestor(remote, job.lastGate.head) === true) ? pinRemote(job, remote) : null;
+      if (d && d.next !== 'merge') return report(job, moveHead(job, d, false, `Push refused: ${tail(e.detail, 5)} `));
+      blockJob(job, `All reviews passed but the pull request could not be opened: ${e.message}`, 'approval');
+      return report(job, 'Could not open the pull request.');
+    }
+    delete job.hostCheck;
+    let host = '';
+    if (job.pr && GH_ENABLED) {
+      const view = hostFacts(job);
+      let h = decideHostMerge(view, job.lastGate.head, 'approve');
+      if (h.next === 'head-moved') {
+        const d = pinRemote(job);
+        if (d.next !== 'merge') return report(job, moveHead(job, d, false));
+        h = { next: 'merge', note: "the host's view was stale" };
+      }
+      job.hostCheck = { at: new Date().toISOString(), when: 'approve', next: h.next, rule: h.rule ?? null, reason: h.reason ?? null, nextStep: h.nextStep ?? null, blockers: h.blockers ?? [], note: h.note ?? null };
+      host = h.next === 'wait' ? ` The host will refuse the merge: ${h.reason}` : view === null ? ' The host could not be read.' : '';
+    }
+    transition(job, 'approve');
+    comment(job, `round ${job.round} reviews all passed (${summary}).${job.pr ? ` Pull request: ${job.pr.url}` : ''}${host}`);
+    return report(job, 'All reviewers passed.');
+  }
+  if (result.stage === 'needs-human') {
+    blockJob(job, result.reason);
+    return report(job, 'Review rounds exhausted.');
+  }
+  comment(job, `round ${job.round} review: ${summary}. Sending back to the builder.`);
+  job.round = result.round;
+  transition(job, 'build', `rework after review: ${result.failed.join(', ')}`);
+  report(job, `Review failed (${result.failed.join(', ')}). The builder must address review-${result.round - 1}-*.md.`);
+};
+
+const short = (sha) => String(sha).slice(0, 7);
+
+/** git merge-base --is-ancestor: exit 0 true, 1 false, anything else null. */
+function isAncestor(a, b) {
+  const r = gitTry(['merge-base', '--is-ancestor', a, b]);
+  return r.code === 0 ? true : r.code === 1 ? false : null;
+}
+
+/** The pull request as the host sees it; null with no pull request, GitHub off, or an answer that is not JSON. */
+function hostFacts(job) {
+  const r = job.pr && GH_ENABLED ? ghTry(['pr', 'view', String(job.pr.number), '--json', 'state,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup']) : { ok: false };
+  try { return r.ok ? JSON.parse(r.out) : null; } catch { return null; }
+}
+
+/** The remote branch's head, fetched into its tracking ref only (never the job's branch); '' when it cannot be read. */
+function remoteHead(job) {
+  const ref = `refs/remotes/origin/${job.branch}`;
+  const r = gitTry(['fetch', 'origin', `+refs/heads/${job.branch}:${ref}`]).ok ? gitTry(['rev-parse', '--verify', `${ref}^{commit}`]) : { ok: false };
+  return r.ok ? r.out : '';
+}
+
+/** decideHeadPin with the remote branch's real head, read when the host shows a commit other than the pinned one. */
+function pinRemote(job, remote = remoteHead(job)) {
+  const pinned = job.lastGate?.head ?? null;
+  const l = gitTry(['rev-parse', '--verify', `${job.branch}^{commit}`]);
+  const moved = remote && remote !== pinned ? remote : l.ok ? l.out : '';
+  return decideHeadPin({ pinned, local: l.ok ? l.out : '', remote, keepsPinned: pinned && moved ? isAncestor(pinned, moved) : null }, job, cfg);
+}
+
+/** In tryMerge: when the host shows another head and the fetched remote confirms it moved, act on it (a headline). */
+function hostMoved(job, h) {
+  const d = h.next === 'head-moved' ? pinRemote(job) : null;
+  return d && d.next !== 'merge' ? moveHead(job, d, true) : null;
+}
+
+/** The branch moved after review and descends from the reviewed head: fast-forward the worktree to it and gate it as a new round, with the last build note carried forward. Throws before changing anything when that cannot be done. */
+function reGate(job, d) {
+  const [wt, reviewed, from] = [job.worktree, job.lastGate.head, job.round];
+  const dirty = git(['status', '--porcelain'], wt);
+  const ff = dirty ? { ok: false, err: `uncommitted changes:\n${dirty}` } : git(['rev-parse', 'HEAD'], wt) === d.sha ? { ok: true } : gitTry(['merge', '--ff-only', d.sha], wt);
+  if (!ff.ok) throw new Error(`Could not fast-forward the worktree to ${short(d.sha)}: ${tail(ff.err, 20)}`);
+  const note = join(jobDir(job.id), `build-${from}.md`);
+  const shas = `Reviewed head: ${reviewed}.\nNew head: ${d.sha}.`;
+  writeJobFile(job, `build-${d.round}.md`, `${existsSync(note) ? readFileSync(note, 'utf8').trimEnd() : `# Build, round ${d.round}`}\n\n## Carried forward\n\nCopied by the factory from round ${from}: nobody rebuilt, the branch moved after review. Every citation is checked again against the new head.\n\n${shas}`);
+  writeJobFile(job, `merge-${from}.md`, `# Merge, round ${from}: re-gate\n\n${d.reason}\n\n${shas}`);
+  Object.assign(job, { reopened: { round: d.round, rule: 'head-moved', reviewedHead: reviewed }, round: d.round, blockedReason: null, waitingFor: null });
+  delete job.hostCheck;
+  transition(job, 'gate', `head moved: ${short(reviewed)} → ${short(d.sha)}, re-gating`);
+  comment(job, `the branch moved after review (${short(reviewed)} → ${short(d.sha)}). Round ${job.round} goes through the gate and the full review again.`);
+  return `The branch moved after review. Round ${job.round} goes through the gate again.`;
+}
+
+/** Acts on a decideHeadPin outcome other than merge: re-gate, or wait for a person. Only a wait inside tryMerge keeps prevStage 'approve', so approve-human retries it; on the verdict path the job never reached approve. */
+function moveHead(job, d, inMerge, prefix = '') {
+  try {
+    if (d.next === 'gate') return reGate(job, d);
+    blockJob(job, `${prefix}${d.reason}`, 'approval');
+  } catch (e) {
+    blockJob(job, `Re-gate failed: ${e.message} Send it back with feedback, or reject it.`, 'approval');
+  }
+  if (inMerge) job.prevStage = 'approve';
+  return 'The branch moved after review, and a person must decide.';
+}
+
+/** The host will not merge yet: wait in 'host', so approve-human retries the merge once the host condition changes. */
+function waitHost(job, h) {
+  const nextStep = h.nextStep.replace('<id>', job.id);
+  job.hostCheck = { at: new Date().toISOString(), when: 'merge', next: 'wait', rule: h.rule, reason: h.reason, nextStep, blockers: h.blockers ?? [], note: null };
+  blockJob(job, `${h.reason} Next: ${nextStep}`, 'host');
+  job.prevStage = 'approve';
+  return `The host will not merge it yet (${h.rule}).`;
+}
+
+/** Records a merge the host or git has made. `files` is read before a local merge removes the worktree. */
+function recordMerged(job, by, files = changedFiles(job)) {
+  cleanupWorktree(job);
+  if (job.pr && GH_ENABLED) gitTry(['push', 'origin', '--delete', job.branch]);
+  job.mergedBy = by;
+  job.filesChanged = files.length;
+  transition(job, 'merged', `merged by ${by}`);
+  comment(job, `merged (${by === 'human' ? 'approved by a human' : 'auto-merged by the factory'}).`);
+  return `Merged (${by}).`;
+}
+
+/** Merges exactly the pinned head (job.lastGate.head), and records it only once the host or git says it merged. */
+function doMerge(job, by) {
+  const pinned = job.lastGate?.head;
+  if (!pinned) throw new Error('No reviewed commit is recorded, so nothing can be merged.');
+  if (job.pr && GH_ENABLED) {
+    const m = ghTry(['pr', 'merge', String(job.pr.number), `--${cfg.approval.mergeMethod}`, '--match-head-commit', pinned]);
+    const view = hostFacts(job);
+    const h = decideHostMerge(view, pinned, 'merge');
+    if (m.ok) return h.merged ? recordMerged(job, by) : waitHost(job, { rule: 'host-queued', reason: `The host queued the merge (state ${view?.state ?? 'unknown'}); it has not merged yet.`, nextStep: HOST_NEXT_STEP['host-queued'] });
+    // Refused: a moved head or a host rule explains it; otherwise the host's own words do.
+    return hostMoved(job, h) ?? waitHost(job, h.next === 'wait' ? h : { rule: 'host-refused', reason: tail(m.err, 20), nextStep: HOST_NEXT_STEP['host-refused'] });
+  }
+  const current = git(['branch', '--show-current']);
+  if (current !== job.base) throw new Error(`The main checkout is on "${current}", not "${job.base}". Switch to ${job.base} and retry.`);
+  const files = changedFiles(job);
+  if (existsSync(job.worktree)) gitTry(['worktree', 'remove', '--force', job.worktree]);
+  const m = gitTry(['merge', '--no-ff', '-m', `Merge ${job.branch}: ${job.title}`, pinned]);
+  if (!m.ok) { gitTry(['merge', '--abort']); throw new Error(`git merge failed: ${m.err || m.out}`); }
+  return recordMerged(job, by, files);
+}
+
+/** What the base check needs from git. Any git error throws, and the job is blocked rather than merged. */
+function baseFacts(job) {
+  if (job.baseRef.startsWith('origin/')) gitTry(['fetch', 'origin', job.base]);
+  const target = git(['rev-parse', '--verify', `${job.baseRef}^{commit}`]);
+  const head = git(['rev-parse', '--verify', `${job.branch}^{commit}`]);
+  const contained = gitTry(['merge-base', '--is-ancestor', target, head]);
+  if (contained.code !== 0 && contained.code !== 1) throw new Error(`git merge-base failed: ${contained.err}`);
+  const worktree = Boolean(job.worktree) && existsSync(job.worktree);
+  const gatedHead = job.lastGate?.head || null;
+  const keepsPinned = gatedHead && head !== gatedHead ? isAncestor(gatedHead, head) : null;
+  return { target, facts: { gatedHead, head, keepsPinned, baseInHead: contained.code === 0, worktree, merge: null, checks: null } };
+}
+
+/** The base moved: merge its tip into the branch and run the whole gate on the result, then decide again. */
+function recheckBase(job, target, facts) {
+  const wt = job.worktree;
+  const file = `base-${job.round}.md`;
+  const moved = `The base branch moved: ${job.baseRef} is at ${target.slice(0, 7)}, which the gated branch did not contain.`;
+  const m = gitTry(['merge', '--no-ff', '-m', `Merge ${job.baseRef} into ${job.branch}`, target], wt);
+  let run = null;
+  if (!m.ok) {
+    gitTry(['merge', '--abort'], wt); // fails harmlessly when git refused to start the merge
+    writeJobFile(job, file, `# Base check, round ${job.round}: FAIL\n\n${moved} Merging it into the branch failed.\n\nChecked against ${job.baseRef} at ${target.slice(0, 7)}.\n\n## Must fix\n\n- Merge ${job.baseRef} into the branch and resolve the conflicts, then make the gate pass on the result.\n\n### Output of \`git merge\`\n\n\`\`\`\n${tail(`${m.out}\n${m.err}`.trim())}\n\`\`\``);
+  } else run = runGate(job, file, 'Base check', { intro: `${moved} The factory merged it into the branch and ran the whole gate again.\n\n`, base: target });
+  const after = { ...facts, head: git(['rev-parse', 'HEAD'], wt), merge: m.ok ? 'clean' : 'conflict', checks: run && (run.pass ? 'pass' : 'fail') };
+  return { d: decideBaseCheck(after, job, cfg), run };
+}
+
+/** Merges only what was checked and reviewed: the pinned head, after the base check (see decideBaseCheck) and, with a pull request, the host's own read (see decideHostMerge). A moved head re-gates; a host that will refuse waits. */
+function tryMerge(job, by) {
+  try {
+    const hosted = Boolean(job.pr && GH_ENABLED);
+    let view = hostFacts(job);
+    if (hosted) {
+      // Read first: a queued merge that has landed is recorded, and a moved remote head is decided before the base check.
+      const h = decideHostMerge(view, job.lastGate?.head, 'merge');
+      if (h.merged) return report(job, recordMerged(job, by));
+      const moved = hostMoved(job, h);
+      if (moved) return report(job, moved);
+    }
+    const { target, facts } = baseFacts(job);
+    let d = decideBaseCheck(facts, job, cfg);
+    let run = null;
+    if (d.next === 'recheck') ({ d, run } = recheckBase(job, target, facts));
+    if (d.next === 'build') {
+      const file = `base-${job.round}.md`;
+      // Why the next round exists, and the head every reviewer passed: the gate reads both to pick its panel.
+      job.reopened = { round: d.round, rule: d.rule, reviewedHead: facts.gatedHead, base: target };
+      job.round = d.round;
+      job.blockedReason = null;
+      job.waitingFor = null;
+      transition(job, 'build', `base moved: see ${file}`);
+      comment(job, `the base branch moved and the combination did not pass. Back to the builder: see ${file}.`);
+      return report(job, `Base check FAILED. The builder must read ${file} and fix it.`);
+    }
+    if (d.next === 'gate' || d.next === 'human') return report(job, moveHead(job, d, true));
+    if (run) {
+      job.lastGate = { ...run.record, rechecked: true };
+      transition(job, job.stage, `base moved: merged ${target.slice(0, 7)} and re-checked`);
+      saveJob(job);
+      openPr(job);
+      view = hostFacts(job);
+    }
+    if (hosted) {
+      const h = decideHostMerge(view, job.lastGate.head, 'merge');
+      const stop = hostMoved(job, h) ?? (h.next === 'wait' ? waitHost(job, h) : null);
+      if (stop) return report(job, stop);
+    }
+    return report(job, doMerge(job, by));
+  } catch (e) {
+    blockJob(job, `Merge failed: ${String(e.stderr || e.message).trim()}`, 'approval');
+    job.prevStage = 'approve';
+    return report(job, 'Merge failed.');
+  }
+}
+
+commands.approve = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'approve');
+  if (!['merge', 'escalate'].includes(flags.decision)) fail('--decision must be merge or escalate');
+  if (!existsSync(join(jobDir(job.id), 'decision.md'))) fail(`decision.md is missing from ${jobDir(job.id)}. The approver must write it before its recommendation is recorded.`);
+  const verdict = decideApproval({ job, recommendation: flags.decision, files: touchedPaths(job) }, cfg);
+  job.approval = { recommendation: flags.decision, reason: flags.reason === true ? '' : flags.reason || '', escalations: verdict.reasons, at: new Date().toISOString() };
+  if (verdict.merge) return tryMerge(job, 'factory');
+  const why = [...verdict.reasons, job.approval.reason].filter(Boolean).join('. ');
+  blockJob(job, `Approval needed: ${why}.${job.pr ? ` Review ${job.pr.url}` : ''}`, 'approval');
+  report(job, 'Escalated to a human.');
+};
+
+/**
+ * The spec check's recommended answers are accepted, by a human (`by` is 'human') or by the factory
+ * itself ('factory'): the spec writer gets them as feedback-<n>.md. Returns n.
+ */
+function acceptRecommendations(job, by) {
+  const n = jobFiles(job.id).filter((f) => f.startsWith('feedback-')).length + 1;
+  const grill = 'grill-' + job.specRound + '.md';
+  writeJobFile(job, 'feedback-' + n + '.md', by === 'human'
+    ? '# Human feedback ' + n + '\n\nThe human accepted every recommended answer in ' + grill + '. Write them into the spec as decisions.'
+    : '# Factory feedback ' + n + '\n\nThe factory accepted every recommended answer in ' + grill + ', because no item needed a human. Write them into the spec as decisions.');
+  job.specRound += 1;
+  job.blockedReason = null;
+  job.waitingFor = null;
+  transition(job, 'spec', by === 'human' ? 'human accepted the recommended answers' : AUTO_ANSWER_NOTE);
+  return n;
+}
+
+commands['approve-human'] = ({ _ }) => {
+  const job = loadJob(_[0]);
+  requireStage(job, 'needs-human');
+  const waiting = job.waitingFor;
+  if (waiting === 'plan') {
+    job.planApproved = true;
+    job.blockedReason = null;
+    job.waitingFor = null;
+    transition(job, 'build', 'plan approved by human');
+    comment(job, 'plan approved by a human. Building.');
+    return report(job, 'Plan approved.');
+  }
+  if (waiting === 'answers' && job.prevStage === 'grill') {
+    acceptRecommendations(job, 'human');
+    return report(job, 'Recommended answers accepted. The spec writer will fold them in.');
+  }
+  if ((waiting === 'approval' || waiting === 'host') && job.prevStage === 'approve') return tryMerge(job, 'human');
+  fail(`This job was blocked during "${job.prevStage}", so there is nothing to approve. Reply with: ${SELF} feedback ${job.id} "<guidance>"`);
+};
+
+commands.feedback = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  const text = _.slice(1).join(' ').trim();
+  if (!text) fail('Usage: feedback <job> "<what the human said>" [--to <stage>]');
+  if (TERMINAL.includes(job.stage)) fail(`Job ${job.id} is already ${job.stage}.`);
+  const n = jobFiles(job.id).filter((f) => f.startsWith('feedback-')).length + 1;
+  writeJobFile(job, `feedback-${n}.md`, `# Human feedback ${n}\n\nGiven while the job was in: ${job.stage}${job.blockedReason ? ` (${job.blockedReason})` : ''}\n\n${text}`);
+  recordMistake(job, job.stage === 'needs-human' ? job.prevStage : job.stage, job.waitingFor === 'answers' ? 'human-answer' : 'human-correction', text);
+  if (job.stage !== 'needs-human') return report(job, `Feedback recorded as feedback-${n}.md.`);
+  const prev = job.prevStage;
+  const to = flags.to || (prev === 'approve' || prev === 'review' || prev === 'gate' ? 'build' : prev === 'grill' ? 'spec' : prev);
+  if (!['intake', 'design', 'spec', 'build'].includes(to)) fail(`Cannot resume into "${to}". Use --to intake, design, spec or build.`);
+  if (to === 'build' && (prev === 'approve' || prev === 'review')) job.round += 1;
+  if (to === 'build') job.gateFailures = 0;
+  job.gateSignatures = [];
+  if (to === 'spec' && existsSync(join(jobDir(job.id), 'grill-' + job.specRound + '.md'))) job.specRound += 1;
+  job.blockedReason = null;
+  job.waitingFor = null;
+  transition(job, to, `human feedback ${n}`);
+  report(job, `Feedback recorded as feedback-${n}.md. Job resumed.`);
+};
+
+commands.block = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  if (TERMINAL.includes(job.stage) || job.stage === 'needs-human') fail(`Job ${job.id} is ${job.stage}.`);
+  blockJob(job, flags.reason && flags.reason !== true ? flags.reason : 'Blocked by an agent. See the job files.');
+  report(job, 'Blocked.');
+};
+
+commands.reject = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  if (TERMINAL.includes(job.stage)) fail(`Job ${job.id} is already ${job.stage}.`);
+  const reason = flags.reason && flags.reason !== true ? flags.reason : 'Rejected';
+  if (job.pr && GH_ENABLED) ghTry(['pr', 'close', String(job.pr.number)]);
+  transition(job, 'rejected', reason);
+  cleanupWorktree(job);
+  if (job.pr && hasOrigin()) gitTry(['push', 'origin', '--delete', job.branch]);
+  comment(job, `rejected. ${reason}`);
+  if (job.issue && GH_ENABLED) ghTry(['issue', 'edit', String(job.issue), '--remove-label', cfg.label]);
+  report(job, 'Rejected.');
+};
+
+commands.usage = ({ _, flags }) => {
+  const job = loadJob(_[0]);
+  const tokens = Number(flags.tokens);
+  if (!flags.stage || !Number.isFinite(tokens)) fail('Usage: usage <job> --stage <name> --model <model> --tokens <n> [--ms <n>]');
+  job.usage.push({ stage: flags.stage, model: flags.model || 'unknown', tokens, ms: Number(flags.ms) || null, at: new Date().toISOString() });
+  saveJob(job);
+  say(`Recorded ${tokens} tokens for ${flags.stage}.`);
+};
+
+commands.next = ({ _ }) => { const job = loadJob(_[0]); say(`[${job.id}] stage=${job.stage} round=${job.round}\n${nextHint(job)}`); };
+
+commands.status = ({ _, flags }) => {
+  if (_[0]) {
+    const job = loadJob(_[0]);
+    if (flags.json) return say(JSON.stringify(job, null, 2));
+    const d = stageDurations(job);
+    const u = usageTotals(job, cfg.pricing);
+    const byStage = Object.entries(usageByStage(job, cfg.pricing));
+    const withCost = ({ tokens, cost }) => `${tokens}${cost === null ? '' : ` (~$${cost.toFixed(2)})`}`;
+    say([
+      `${job.id}: ${job.title}`,
+      `stage=${job.stage} round=${job.round} risk=${job.risk || '?'} surfaces=${job.surfaces.join(',') || '-'} gateFailures=${job.gateFailures}`,
+      job.url ? `issue: ${job.url}` : null,
+      job.pr ? `pr:    ${job.pr.url}` : null,
+      `time:  ${Object.entries(d).map(([s, ms]) => `${s} ${formatDuration(ms)}`).join(', ')}`,
+      `tokens: ${withCost(u)}`,
+      byStage.length ? `  by stage: ${byStage.map(([stage, t]) => `${stage} ${withCost(t)}`).join(', ')}` : null,
+      `files: ${jobFiles(job.id).join(', ')}`,
+      nextHint(job),
+    ].filter(Boolean).join('\n'));
+    return;
+  }
+  commands.list({ flags });
+};
+
+commands.list = ({ flags }) => {
+  const jobs = listJobs();
+  if (flags.json) return say(JSON.stringify(jobs, null, 2));
+  if (!jobs.length) return say('No jobs yet.');
+  for (const j of jobs) say(`${j.stage.padEnd(12)} ${j.id.padEnd(44)} risk=${(j.risk || '?').padEnd(6)} round=${j.round}${j.stage === 'needs-human' ? `  <- ${j.blockedReason}` : ''}`);
+};
+
+commands.stats = () => {
+  const lessons = loadLessons();
+  say(JSON.stringify({ ...computeStats(listJobs(), cfg.pricing), lessons: lessons.length, lessonsToPromote: lessonsToPromote(lessons, cfg).map((l) => ({ id: l.id, seen: l.seen, text: l.text })) }, null, 2));
+};
+
+// Prints the pull request description exactly as it will be posted, for a human or an agent to check.
+commands['pr-preview'] = ({ _ }) => {
+  const job = loadJob(_[0]);
+  const file = join(jobDir(job.id), 'pr.md');
+  if (!existsSync(file)) fail(`pr.md is missing from ${jobDir(job.id)}.`);
+  const problems = validatePrDescription(readFileSync(file, 'utf8'));
+  if (problems.length) fail(`pr.md is not in the required format:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+  say(prBody(job));
+};
+
+commands.brief = ({ _, flags }) => {
+  const role = flags.role ?? null;
+  if (role !== null && !BRIEF_ROLES.includes(role)) fail(`--role must be one of: ${BRIEF_ROLES.join(', ')}. Omit --role for the full brief.`);
+  const job = loadJob(_[0]);
+  say(renderBrief(job, loadLessons(), cfg, baseCharter(job), role));
+};
+
+const csv = (v) => (v && v !== true ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : []);
+
+commands.lesson = ({ _, flags }) => {
+  const [action, id] = _;
+  let lessons = loadLessons();
+  const job = flags.job && flags.job !== true ? loadJob(flags.job).id : undefined;
+  if (action === 'list') return say(lessons.length ? lessons.map((l) => `${l.id}  seen=${l.seen}  [${l.agents.join(',')}]${l.types.length ? ` types=${l.types.join(',')}` : ''}${l.surfaces.length ? ` surfaces=${l.surfaces.join(',')}` : ''}\n     ${l.text}`).join('\n') : 'No lessons yet.');
+  if (action === 'add') {
+    const agents = csv(flags.agents);
+    const r = addLesson(lessons, { text: flags.text, agents: agents.length ? agents : ['all'], types: csv(flags.types), surfaces: csv(flags.surfaces), job });
+    saveLessons(r.lessons, renderLessons(r.lessons, cfg));
+    return say(r.duplicate ? `That lesson already exists as ${r.lesson.id}; counted it as happening again.` : `Added lesson ${r.lesson.id}.`);
+  }
+  if (action === 'seen') {
+    lessons = markSeen(lessons, id, job).lessons;
+    saveLessons(lessons, renderLessons(lessons, cfg));
+    const l = lessons.find((x) => x.id === id);
+    return say(`Lesson ${id} has now gone wrong ${l.seen} times.${l.seen >= cfg.memory.promoteAfter ? ' Advice is not working: propose a deterministic check for it.' : ''}`);
+  }
+  if (action === 'remove') {
+    if (!lessons.some((l) => l.id === id)) fail(`No lesson ${id}`);
+    lessons = lessons.filter((l) => l.id !== id);
+    saveLessons(lessons, renderLessons(lessons, cfg));
+    return say(`Removed lesson ${id}.`);
+  }
+  fail(`Usage: lesson add --text "<what to do differently>" [--agents ${LESSON_AGENTS.join(',')}] [--types ${TYPES.join(',')}] [--surfaces <csv>] [--job <job>]
+       lesson seen <id> [--job <job>]   |   lesson remove <id>   |   lesson list`);
+};
+
+commands.learned = ({ _ }) => {
+  const job = loadJob(_[0]);
+  if (job.learn !== 'pending') fail(`Job ${job.id} has nothing waiting to be learned (learn=${job.learn}).`);
+  job.learn = 'done';
+  saveJob(job);
+  say(`Recorded: the factory has learned from ${job.id}. Commit factory/memory and factory/LESSONS.md so the lessons are shared.`);
+};
+
+commands.help = () => say(`Factory job control. The only writer of factory/jobs/<id>/job.json.
+
+  queue                                   What is running, what is waiting, what to start
+  create <issue#> | --title "..."         Start a job from a GitHub issue, or a local job
+  intake <job> --decision --type --risk --pain --surfaces --reason
+  split <job>                             File the tickets a decompose run proposed, in dependency order
+  design-done <job>                       Design is written
+  spec-done <job>                         Spec is written; it goes to the spec check
+  grill <job> --result <clear|revise|ask> Record the spec check (may stop for answers or plan review)
+  gate <job>                              Run the deterministic checks on the build
+  verdict <job> <reviewer> <pass|fail>    Record one reviewer's verdict
+  approve <job> --decision <merge|escalate> --reason
+  approve-human <job>                     A human approved the plan, the recommended answers, or the merge
+  feedback <job> "<text>" [--to stage]    Record human guidance and resume a blocked job
+  block <job> --reason "..."              Stop and wait for a human
+  reject <job> --reason "..."             Drop the job
+  usage <job> --stage --model --tokens    Record token usage for cost tracking
+  lesson add|seen|remove|list             The factory's memory of its own mistakes
+  learned <job>                           The retro for a finished job is done
+  pr-preview <job>                        Check pr.md and print the pull request description as it will be posted
+  brief <job> [--role <role>]             Print the job's brief, or one stage's (intake, design, spec, grill, builder, reviewers)
+  next <job> | status [job] | list | stats`);
+
+const [cmd = 'help', ...rest] = process.argv.slice(2);
+if (!commands[cmd]) fail(`Unknown command "${cmd}". Run: ${SELF} help`);
+try { commands[cmd](parseArgs(rest)); } catch (e) { fail(String(e.stderr || e.message).trim()); }

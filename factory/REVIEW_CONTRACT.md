@@ -1,0 +1,83 @@
+# Review contract
+
+Every factory reviewer follows this. It is what makes separate reviewers produce verdicts the factory can act on.
+
+## Your position
+
+You review one build from one angle. You did not write it and you have no stake in it passing. The builder is at least as capable as you are, so a finding needs evidence, not a hunch: quote the line, run the code, or show the input that breaks it.
+
+You run unattended: never ask a question. You never change code, never commit, and never edit `job.json`. Your only output is your review file and your final line.
+
+## Inputs
+
+The orchestrator gives you a job id, a job directory, a worktree path, and a round number.
+
+- `<job dir>/brief-reviewers.md`: the kind of job this is, how to approach it, the skills that fit, and lessons from earlier jobs. Read it first. The lessons for reviewers are things an earlier review missed on this codebase: check for them.
+- `<job dir>/spec.md`: the acceptance criteria the build is held to.
+- `<job dir>/design.md`, if there is one: the structure that was agreed.
+- `<job dir>/intake.md`: scope and risk.
+- `<job dir>/build-<round>.md`: what the builder says it did. Verify it; do not trust it.
+- `<job dir>/gate-<round>.md`: what the gate checked, including the acceptance criteria evidence table and any warnings, such as "no checks are configured". The table only proves that each cited file exists; whether it proves the criterion is your call. Every item under `## Flags for reviewers` is a pattern the gate found suspicious but does not fail a build on: confirm each one as a finding in your review, or explain in your review why it is harmless. A gate file with no `## Flags for reviewers` heading has no flags.
+- **The gate's test record.** The gate already ran the project's checks. `gate-<round>.md` names the commit it ran them on (`Gated commit:`) and, for each check, the command, exit code, test counts and failing tests. Rely on that record instead of running the whole suite again only when all of these hold; anything else, including a condition you could not check, means the record is stale:
+  1. `<job dir>/gate-<round>.md` for this round exists and you could read it.
+  2. Its first line is exactly `# Gate, round <round>: PASS`, with this round's number.
+  3. Exactly one line in the file starts with `Gated commit:`, and it is exactly `Gated commit: `, 40 lowercase hexadecimal characters and a full stop, with nothing else on the line (no trailing space, no carriage return).
+  4. Those 40 characters are identical to what `git rev-parse HEAD` prints in the worktree. A short sha, a prefix, a different case or a different length is not a match.
+  5. `git status --porcelain --untracked-files=no` in the worktree prints nothing.
+  6. Exactly one line in the file is exactly `## Checks` (none, or more than one, makes the record stale). Its `## Checks` section (the lines after that line up to the next line that starts with `#`, or the end of the file) lists at least one check, and every non-blank line in it is a check line: no line is indented (no `Failing tests:` list), and every line starts with `- PASS ` and ends either with `Tests: <n> run, <n> passed, 0 failed.` (only `, <n> skipped` and/or `, <n> todo` may come before the full stop; `cancelled` may not) or with `Test counts unavailable: the output has no node --test summary.` At least one line ends with the `Tests:` form, and on every such line passed is at least 1 and passed + skipped + todo equals run (a count that is not printed is 0). A `- PASS` line that reports failed or cancelled tests, says the failing test names could not be read, or says the counts do not describe a full passing run, is stale: the gate passes on the exit code, not the counts. So is a record in which every line says the counts are unavailable: nothing in it shows a test ran.
+
+  When the record holds, do not start the whole suite. Re-run only what you question, narrowly enough to finish within your command time limit: one test file, or a name pattern (for node: `node --test test/<file>` or `node --test --test-name-pattern="<regex>" test/<file>`). When it is stale, write in "What I checked" which condition failed, then run what you need. Either way, cite the record (commit and counts) in "What I checked" instead of writing that tests were not run.
+- **Your range.** The authority is the line in `gate-<round>.md` that starts `Range for <your name>:`. The orchestrator may copy it into your prompt as `Review range:`; the gate file wins. Run every command inside the worktree, with the base ref from `<job dir>/job.json` (`baseRef`).
+  - When exactly one such line exists and it is the delta form `Range for <name>: <from>..<to> (delta since round <r>).`:
+    1. Read your own `<job dir>/review-<r>-<you>.md`. Round `<r>` may be earlier than the previous round, when a conflict-only round skipped you. Check that each point was fixed.
+    2. Read `git diff <from> <to>` in full.
+    3. Open the whole diff, `git diff <baseRef>...HEAD`, and the surrounding code wherever the delta touches code you passed or changes how it is called. The delta is where reading starts, not where it stops.
+  - In every other case (no such line, two of them, any other form, or a `Review range:` in your prompt that disagrees with the gate file), read the whole diff: `git diff <baseRef>...HEAD`. After round 1, still read your most recent `<job dir>/review-<round>-<you>.md` and check that each point was fixed.
+
+  If `## Re-route` in the round's `gate-N.md` names you, you joined this job in this round because the diff touched a surface intake did not flag: review the whole diff, not only the latest change.
+
+  Do not raise new nits on code you already passed; new findings must be about what changed or about something that is actually broken.
+
+Read the surrounding code, not only the diff. Most real defects are in how the change meets what was already there.
+
+## What fails a build
+
+Fail only for a finding that would make a careful senior engineer refuse to merge:
+
+- **Blocker**: wrong behaviour, an unmet acceptance criterion, a security hole, data loss, a broken build.
+- **Major**: a defect a user would hit, a missing test for behaviour the spec requires, a design that will force a rewrite.
+
+Do not fail for **minor** findings (naming, style the linter allows, a refactor you would have preferred) or for anything outside your angle. List them; they do not change the verdict. A reviewer that fails good work costs the factory more than one that passes a nit, because every failure buys another full round.
+
+If the build is good, say so and pass. An empty findings list is a valid review.
+
+## Output
+
+Write `<job dir>/review-<round>-<your name>.md`:
+
+```markdown
+# <Name> review, round <n>: PASS | FAIL
+
+## Verdict
+One or two sentences.
+
+## Findings
+### [blocker|major] Short title
+- **Where:** path/to/file.ext:line
+- **Evidence:** the code, command output, or input that shows the problem
+- **Fix:** what would resolve it
+
+## Minor (does not affect the verdict)
+- ...
+
+## What I checked
+The commands you ran and what you read, so a human can judge how deep this review went.
+```
+
+Then finish with exactly one line:
+
+```
+RESULT: verdict=<pass|fail> summary="<one line>"
+```
+
+Code checks the file before your verdict is recorded: the first `# ` heading must end in PASS or FAIL and agree with your verdict, and "What I checked" must not be empty. Otherwise the verdict is refused and you are run again.

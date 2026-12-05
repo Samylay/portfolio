@@ -36,3 +36,9 @@ next-env.d.ts
 
 #vscode
 .vscode
+
+# Software factory
+factory/jobs/
+factory/inbox/done/
+factory/retro-proposals.md
+.factory/

@@ -10,8 +10,10 @@ import { SectionHeading, Reveal } from "@/components/section";
 import { siteConfig } from "@/config/site";
 import { TrackedExternalLink } from "@/components/analytics";
 
-// Messages are relayed to Samy's inbox by FormSubmit (no account, no key).
-const FORM_ENDPOINT = "https://formsubmit.co/ajax/layaida.samy@gmail.com";
+// Messages are relayed to Samy's inbox by Web3Forms. The access key is public
+// by design (it only aliases the inbox), so it can live in client code.
+const FORM_ENDPOINT = "https://api.web3forms.com/submit";
+const FORM_ACCESS_KEY = "2da9264f-0814-42fa-8776-836d5554ff58";
 
 type Status = "idle" | "sending" | "sent" | "error";
 
@@ -35,21 +37,24 @@ const Contact = () => {
         return;
       }
       setStatus("sending");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+
       try {
         const res = await fetch(FORM_ENDPOINT, {
           method: "POST",
+          signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
             Accept: "application/json",
           },
           body: JSON.stringify({
+            access_key: FORM_ACCESS_KEY,
+            subject: `Portfolio contact: ${values.firstName}`,
+            from_name: "samylayaida.com",
             name: values.firstName,
             email: values.email,
             message: values.comment,
-            _subject: `Portfolio contact: ${values.firstName}`,
-            _replyto: values.email,
-            _template: "table",
-            _captcha: "false",
           }),
         });
         const data = await res.json().catch(() => ({}));
@@ -61,6 +66,8 @@ const Contact = () => {
         resetForm();
       } catch {
         setStatus("error");
+      } finally {
+        clearTimeout(timer);
       }
     },
   });

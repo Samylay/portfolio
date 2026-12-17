@@ -69,7 +69,7 @@ export default function PrivacyPage() {
             <h2>Contact messages</h2>
             <p>
               When you send the contact form, your name, email address and
-              message are passed to FormSubmit (formsubmit.co), which forwards
+              message are passed to Web3Forms (web3forms.com), which forwards
               them to my inbox. This site does not store them. I use your message
               and address to reply and keep the correspondence as needed.
             </p>

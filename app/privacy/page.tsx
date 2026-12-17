@@ -68,10 +68,10 @@ export default function PrivacyPage() {
 
             <h2>Contact messages</h2>
             <p>
-              The contact form opens your email application with the message you
-              entered. This site does not submit or store the form contents. If
-              you email me, I use your message and address to reply and keep the
-              correspondence as needed.
+              When you send the contact form, your name, email address and
+              message are passed to FormSubmit (formsubmit.co), which forwards
+              them to my inbox. This site does not store them. I use your message
+              and address to reply and keep the correspondence as needed.
             </p>
 
             <h2>Hosting</h2>

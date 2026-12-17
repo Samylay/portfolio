@@ -1,4 +1,5 @@
 "use client";
+import { useState } from "react";
 import { useFormik } from "formik";
 import * as Yup from "yup";
 import { Input, Textarea } from "@nextui-org/input";
@@ -9,7 +10,15 @@ import { SectionHeading, Reveal } from "@/components/section";
 import { siteConfig } from "@/config/site";
 import { TrackedExternalLink } from "@/components/analytics";
 
+// Messages are relayed to Samy's inbox by FormSubmit (no account, no key).
+const FORM_ENDPOINT = "https://formsubmit.co/ajax/layaida.samy@gmail.com";
+
+type Status = "idle" | "sending" | "sent" | "error";
+
 const Contact = () => {
+  const [status, setStatus] = useState<Status>("idle");
+  const [honey, setHoney] = useState("");
+
   const formik = useFormik({
     initialValues: { firstName: "", email: "", comment: "" },
     validationSchema: Yup.object({
@@ -19,13 +28,48 @@ const Contact = () => {
         .min(25, "Must be at least 25 characters")
         .required("Required"),
     }),
-    onSubmit: (values) => {
-      const subject = `Hello from ${values.firstName}`;
-      const body = `${values.comment}\n\n— ${values.firstName} (${values.email})`;
+    onSubmit: async (values, { resetForm }) => {
+      if (honey) {
+        setStatus("sent");
 
-      window.location.href = `mailto:layaida.samy@gmail.com?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+        return;
+      }
+      setStatus("sending");
+      try {
+        const res = await fetch(FORM_ENDPOINT, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            name: values.firstName,
+            email: values.email,
+            message: values.comment,
+            _subject: `Portfolio contact: ${values.firstName}`,
+            _replyto: values.email,
+            _template: "table",
+            _captcha: "false",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok || String(data.success) === "false") {
+          throw new Error(data.message || `HTTP ${res.status}`);
+        }
+        setStatus("sent");
+        resetForm();
+      } catch {
+        setStatus("error");
+      }
     },
   });
+
+  const mailtoFallback = `mailto:layaida.samy@gmail.com?subject=${encodeURIComponent(
+    `Hello from ${formik.values.firstName}`,
+  )}&body=${encodeURIComponent(
+    `${formik.values.comment}\n\n- ${formik.values.firstName} (${formik.values.email})`,
+  )}`;
 
   return (
     <section className="pt-24 sm:pt-28" id="contact">
@@ -34,7 +78,8 @@ const Contact = () => {
         <Reveal>
           <div>
             <p className="text-default-600">
-              Building something, or stuck on something? Write to me here or directly:
+              Building something, or stuck on something? Write to me here or
+              directly:
             </p>
             <div className="mt-6 flex flex-col gap-3 font-mono text-sm">
               <Link
@@ -90,16 +135,43 @@ const Contact = () => {
               variant="bordered"
               {...formik.getFieldProps("comment")}
             />
+            <input
+              aria-hidden="true"
+              autoComplete="off"
+              className="hidden"
+              name="_honey"
+              tabIndex={-1}
+              type="text"
+              value={honey}
+              onChange={(e) => setHoney(e.target.value)}
+            />
             <Button
               className="transition-[transform,box-shadow] duration-200 ease-[var(--ease-out-custom)] hover:-translate-y-0.5 hover:shadow-lg active:scale-[0.97]"
               color="primary"
+              isLoading={status === "sending"}
               radius="full"
               size="lg"
               type="submit"
               variant="shadow"
             >
-              Send message
+              {status === "sending" ? "Sending" : "Send message"}
             </Button>
+            <p aria-live="polite" className="min-h-[1.5rem] text-sm">
+              {status === "sent" && (
+                <span className="text-success">
+                  Thanks, your message is on its way. I will reply by email.
+                </span>
+              )}
+              {status === "error" && (
+                <span className="text-danger">
+                  It did not go through.{" "}
+                  <Link className="text-sm" href={mailtoFallback}>
+                    Send it by email instead
+                  </Link>
+                  .
+                </span>
+              )}
+            </p>
           </form>
         </Reveal>
       </div>
